@@ -55,21 +55,66 @@ class MultiColumnIndex(object):
             uuid=row.uuid,
             **{c.column: getattr(row, c.column) for c in self.columns})
 
+    def _hash_key(self, entry):
+        """Returns what the entries that compare equal to 'entry' share, or
+        None if the values of its columns cannot tell."""
+        try:
+            key = tuple([c.key(entry) for c in self.columns])
+            hash(key)
+        except Exception:
+            return None
+        return key
+
+    @property
+    def values(self):
+        """The entries in the order of the index.
+
+        The order costs a comparison in Python for every step of every
+        search, so it is made when something first asks for it, which looking
+        entries up by equal values does not."""
+        if self._sorted is None:
+            self._sorted = sortedcontainers.SortedListWithKey(
+                (e for entries in self._by_key.values() for e in entries),
+                key=functools.cmp_to_key(self._cmp))
+            self._by_key = None
+        return self._sorted
+
     def add(self, row):
         if not all(hasattr(row, col.column) for col in self.columns):
             # This is a new row, but it hasn't had the necessary columns set
             # We'll add it later
             return
-        self.values.add(self.index_entry_from_row(row))
+        entry = self.index_entry_from_row(row)
+        if self._sorted is None:
+            key = self._hash_key(entry)
+            if key is not None:
+                self._by_key.setdefault(key, []).append(entry)
+                return
+        self.values.add(entry)
 
     def remove(self, row):
-        self.values.remove(self.index_entry_from_row(row))
+        entry = self.index_entry_from_row(row)
+        if self._sorted is None:
+            key = self._hash_key(entry)
+            entries = self._by_key.get(key) if key is not None else None
+            if not entries or entry not in entries:
+                raise ValueError("{!r} not in list".format(entry))
+            entries.remove(entry)
+            if not entries:
+                del self._by_key[key]
+            return
+        self._sorted.remove(entry)
 
     def clear(self):
-        self.values = sortedcontainers.SortedListWithKey(
-            key=functools.cmp_to_key(self._cmp))
+        self._by_key = {}
+        self._sorted = None
 
     def irange(self, start, end):
+        if self._sorted is None:
+            key = self._hash_key(start)
+            if key is not None and key == self._hash_key(end):
+                return iter([r._table.rows[r.uuid]
+                             for r in self._by_key.get(key, ())])
         return iter(r._table.rows[r.uuid]
                     for r in self.values.irange(start, end))
 

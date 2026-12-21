@@ -15,11 +15,13 @@
 import collections
 import enum
 import functools
+import sys
 import uuid
 
 import ovs.db.data as data
 import ovs.db.parser
 import ovs.db.schema
+import ovs.db.types
 import ovs.jsonrpc
 import ovs.ovsuuid
 import ovs.poller
@@ -75,6 +77,167 @@ class ColumnDefaultDict(dict):
 
     def __contains__(self, item):
         return item in self.keys()
+
+
+class RawColumnDict(ColumnDefaultDict):
+    """A column dictionary that keeps columns as the JSON they arrived in
+
+    A column becomes a Datum when it is first read through this dictionary,
+    and is kept as one from then on.  See Idl.lazy_rows.
+    """
+    __slots__ = ('_raw', )
+
+    def __init__(self, table, raw):
+        super().__init__(table)
+        self._raw = raw
+
+    def __missing__(self, column_name):
+        column = self._table.columns[column_name]
+        default = ovs.db.data.Datum.default(column.type)
+        try:
+            datum_json = self._raw.pop(column_name)
+        except KeyError:
+            return default
+        try:
+            datum = data.Datum.from_json(column.type, datum_json)
+        except error.Error as e:
+            # XXX rate-limit
+            vlog.warn("error parsing column %s in table %s: %s"
+                      % (column_name, self._table.name, e))
+            return default
+        # Idl.__row_update() keeps what differs from the default, and so
+        # does this, for the two to hold the same once all has been read.
+        if datum != default:
+            dict.__setitem__(self, column_name, datum)
+        return datum
+
+    def __setitem__(self, column_name, datum):
+        self._raw.pop(column_name, None)
+        dict.__setitem__(self, column_name, datum)
+
+    def __bool__(self):
+        if dict.__len__(self):
+            return True
+        columns = self._table.columns
+        for column_name in list(self._raw):
+            if self.would_keep(column_name, columns[column_name]):
+                return True
+        return False
+
+    def get(self, column_name, default=None):
+        if column_name in self._raw:
+            self[column_name]
+        return dict.get(self, column_name, default)
+
+    def items(self):
+        return iter((k, self[k]) for k in self)
+
+    def would_keep(self, column_name, column):
+        """Returns whether Idl.__row_update() would have kept a column that
+        is still raw: a scalar if it parses, and anything else if it parses
+        and is not empty."""
+        if column.plain_key is not None:
+            value = self.read_plain(column_name, column)
+            if value is not _NOT_PLAIN:
+                return column.scalar or bool(value)
+        if (column.type.n_min == 0
+                and self._raw[column_name] == column.default_json):
+            return False
+        self[column_name]
+        return dict.__contains__(self, column_name)
+
+    def read_plain(self, column_name, column):
+        """Returns what Datum.to_python() would for a column that is still
+        raw, without making the Datum, or _NOT_PLAIN if this cannot tell."""
+        try:
+            json = self._raw[column_name]
+        except KeyError:
+            return _NOT_PLAIN
+        type_ = column.type
+        key = column.plain_key
+        if type(json) is not list:
+            if type(json) is not key:
+                return _NOT_PLAIN
+            if column.plain_value is not None:
+                return _NOT_PLAIN
+            if column.key_allows is not None and not column.key_allows(json):
+                return _NOT_PLAIN
+            if type_.n_min > 1 or type_.n_max < 1:
+                return _NOT_PLAIN
+            return json if type_.n_min == 1 and type_.n_max == 1 else [json]
+        if len(json) != 2 or type(json[1]) is not list:
+            return _NOT_PLAIN
+        class_, inner = json
+        n = len(inner)
+        if n < type_.n_min or n > type_.n_max:
+            return _NOT_PLAIN
+        value = column.plain_value
+        if value is None:
+            if class_ != "set":
+                return _NOT_PLAIN
+            allows = column.key_allows
+            for element in inner:
+                if type(element) is not key:
+                    return _NOT_PLAIN
+                if allows is not None and not allows(element):
+                    return _NOT_PLAIN
+            elements = set(inner)
+            if len(elements) != n:
+                return _NOT_PLAIN
+            return sorted(elements)
+        if class_ != "map":
+            return _NOT_PLAIN
+        result = {}
+        for pair in inner:
+            if type(pair) is not list or len(pair) != 2:
+                return _NOT_PLAIN
+            k, v = pair
+            if type(k) is not key or type(v) is not value:
+                return _NOT_PLAIN
+            if column.key_allows is not None and not column.key_allows(k):
+                return _NOT_PLAIN
+            if (column.value_allows is not None
+                    and not column.value_allows(v)):
+                return _NOT_PLAIN
+            result[k] = v
+        if len(result) != n:
+            return _NOT_PLAIN
+        return result
+
+
+_NOT_PLAIN = object()
+_PLAIN_TYPES = {ovs.db.types.StringType: str,
+                ovs.db.types.IntegerType: int,
+                ovs.db.types.BooleanType: bool}
+
+
+def _plain_type(base):
+    """Returns the Python type of the atoms of 'base' if their JSON form is
+    their Python value, otherwise None."""
+    return None if base is None else _PLAIN_TYPES.get(base.type)
+
+
+def _plain_allows(base):
+    """Returns a function that tells whether a value of the plain type of
+    'base' meets its constraints, as Atom.check_constraints() has them, or
+    None if it has none."""
+    if base is None:
+        return None
+    if base.enum is not None:
+        return frozenset(atom.value for atom in base.enum.values).__contains__
+    low, high = base.min, base.max
+    if base.type == ovs.db.types.IntegerType:
+        if low is not None and high is not None:
+            return lambda value: low <= value <= high
+        elif low is not None:
+            return lambda value: value >= low
+        elif high is not None:
+            return lambda value: value <= high
+    elif base.type == ovs.db.types.StringType:
+        shortest, longest = base.min_length, base.max_length
+        if shortest != 0 or longest != sys.maxsize:
+            return lambda value: shortest <= len(value) <= longest
+    return None
 
 
 class Monitor(enum.Enum):
@@ -167,6 +330,14 @@ class IdlColumn(object):
     def __init__(self, column):
         self._column = column
         self.alert = True
+        self.default_json = data.Datum.default(column.type).to_json()
+        self.scalar = column.type.is_scalar()
+        self.plain_key = _plain_type(column.type.key)
+        self.plain_value = _plain_type(column.type.value)
+        if column.type.value is not None and self.plain_value is None:
+            self.plain_key = None
+        self.key_allows = _plain_allows(column.type.key)
+        self.value_allows = _plain_allows(column.type.value)
 
     def __getattr__(self, attr):
         return getattr(self._column, attr)
@@ -223,6 +394,13 @@ class Idl(object):
     - 'txn': The ovs.db.idl.Transaction object for the database transaction
       currently being constructed, if there is one, or None otherwise.
 """
+
+    # Whether a row that the database sends is kept as the JSON it arrived
+    # in, each column becoming a Datum only when something reads it.  A copy
+    # of a large database then loads in a fraction of the time and memory.
+    # What a column reads as does not change.  A value that does not fit its
+    # column is reported when the column is first read, not when it arrives.
+    lazy_rows = False
 
     IDL_S_INITIAL = 0
     IDL_S_SERVER_SCHEMA_REQUESTED = 1
@@ -1000,13 +1178,16 @@ class Idl(object):
                 vlog.warn("cannot add existing row %s from table"
                           " %s" % (uuid, table.name))
                 del table.rows[uuid]
-            row = self.__create_row(table, uuid)
             if "insert" in row_update:
                 row_update = row_update['insert']
             else:
                 row_update = row_update['initial']
             self.__add_default(table, row_update)
-            changed = self.__row_update(table, row, row_update)
+            if self.lazy_rows:
+                row, changed = self.__create_raw_row(table, uuid, row_update)
+            else:
+                row = self.__create_row(table, uuid)
+                changed = self.__row_update(table, row, row_update)
             table.rows[uuid] = row
             if changed:
                 return Notice(ROW_CREATE, row)
@@ -1208,6 +1389,36 @@ class Idl(object):
     def __create_row(self, table, uuid):
         return Row(self, table, uuid, ColumnDefaultDict(table))
 
+    def __create_raw_row(self, table, uuid, row_json):
+        # 'changed' has to come out as __row_update() would have it, where
+        # a scalar that parses always counts and anything else counts
+        # unless it is empty.  Most rows have a plain column that settles it.
+        row_data = RawColumnDict(table, row_json)
+        columns = table.columns
+        changed = False
+        unsure = []
+        for column_name in list(row_json):
+            column = columns.get(column_name)
+            if not column:
+                # XXX rate-limit
+                vlog.warn("unknown column %s updating table %s"
+                          % (column_name, table.name))
+                del row_json[column_name]
+            elif not changed and column.alert:
+                value = _NOT_PLAIN
+                if column.plain_key is not None:
+                    value = row_data.read_plain(column_name, column)
+                if value is _NOT_PLAIN:
+                    unsure.append(column)
+                elif column.scalar or value:
+                    changed = True
+        if not changed:
+            for column in unsure:
+                if row_data.would_keep(column.name, column):
+                    changed = True
+                    break
+        return Row(self, table, uuid, row_data), changed
+
     def __error(self):
         self._session.force_reconnect()
 
@@ -1385,6 +1596,12 @@ class Row(object):
         except KeyError:
             raise AttributeError("%s instance has no attribute '%s'" %
                                  (self.__class__.__name__, column_name))
+        if (column.plain_key is not None and not self._changes
+                and not self._mutations
+                and type(self._data) is RawColumnDict):
+            value = self._data.read_plain(column_name, column)
+            if value is not _NOT_PLAIN:
+                return value
         datum = self._changes.get(column_name)
         inserts = None
         if '_inserts' in self._mutations.keys():
@@ -1435,6 +1652,27 @@ class Row(object):
                     datum = inserts
 
         return datum.to_python(self._uuid_to_row)
+
+    def committed(self, column_name):
+        """Returns what the database holds in 'column_name', whatever the
+        transaction in progress does to it, or None if the database does not
+        hold the row yet.
+
+        The value is the one that reading the column gives, but for a
+        reference to a row, which comes as its UUID."""
+        try:
+            column = self._table.columns[column_name]
+        except KeyError:
+            raise AttributeError("%s instance has no attribute '%s'" %
+                                 (self.__class__.__name__, column_name))
+        row_data = self._data
+        if row_data is None:
+            return None
+        if column.plain_key is not None and type(row_data) is RawColumnDict:
+            value = row_data.read_plain(column_name, column)
+            if value is not _NOT_PLAIN:
+                return value
+        return row_data[column_name].to_python(lambda atom, base: atom)
 
     def __setattr__(self, column_name, value):
         assert self._changes is not None
